@@ -1044,6 +1044,12 @@ Like ``cache.set()``, ``set_many()`` takes an optional ``timeout`` parameter.
 On supported backends (memcached), ``set_many()`` returns a list of keys that
 failed to be inserted.
 
+.. versionchanged:: 6.2
+
+    On the database cache backend, ``set_many()`` now writes all values in a
+    single atomic query; if the write fails, no values are stored and every key
+    is returned as failed. Previously each key was written separately.
+
 .. method:: cache.delete(key, version=None)
 
 You can delete keys explicitly with ``delete()`` to clear the cache for a

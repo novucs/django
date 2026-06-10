@@ -88,13 +88,9 @@ class DatabaseCache(BaseDatabaseCache):
 
         result = {}
         expired_keys = []
-        expression = models.Expression(output_field=models.DateTimeField())
-        converters = connection.ops.get_db_converters(
-            expression
-        ) + expression.get_db_converters(connection)
+        convert_expires = self._expires_converter(connection)
         for key, value, expires in rows:
-            for converter in converters:
-                expires = converter(expires, expression, connection)
+            expires = convert_expires(expires)
             if expires < tz_now():
                 expired_keys.append(key)
             else:
@@ -106,17 +102,50 @@ class DatabaseCache(BaseDatabaseCache):
 
     def set(self, key, value, timeout=DEFAULT_TIMEOUT, version=None):
         key = self.make_and_validate_key(key, version=version)
-        self._base_set("set", key, value, timeout)
+        self._base_set_many("set", {key: value}, timeout)
 
     def add(self, key, value, timeout=DEFAULT_TIMEOUT, version=None):
         key = self.make_and_validate_key(key, version=version)
-        return self._base_set("add", key, value, timeout)
+        return not self._base_set_many("add", {key: value}, timeout)
 
     def touch(self, key, timeout=DEFAULT_TIMEOUT, version=None):
         key = self.make_and_validate_key(key, version=version)
-        return self._base_set("touch", key, None, timeout)
+        return not self._base_set_many("touch", {key: None}, timeout)
 
-    def _base_set(self, mode, key, value, timeout=DEFAULT_TIMEOUT):
+    def set_many(self, data, timeout=DEFAULT_TIMEOUT, version=None):
+        key_map = {
+            self.make_and_validate_key(key, version=version): key for key in data
+        }
+        safe_data = {key: data[orig] for key, orig in key_map.items()}
+        failed_keys = self._base_set_many("set", safe_data, timeout)
+        return [key_map[key] for key in failed_keys]
+
+    def _encode(self, value):
+        pickled = pickle.dumps(value, self.pickle_protocol)
+        # The DB column is expecting a string, so make sure the value is a
+        # string, not bytes. Refs #19274.
+        return base64.b64encode(pickled).decode("latin1")
+
+    def _expires_converter(self, connection):
+        # Normalize the raw "expires" value from the cursor into a comparable
+        # datetime (honoring USE_TZ and backend time zone support).
+        expression = models.Expression(output_field=models.DateTimeField())
+        converters = connection.ops.get_db_converters(
+            expression
+        ) + expression.get_db_converters(connection)
+
+        def convert(value):
+            for converter in converters:
+                value = converter(value, expression, connection)
+            return value
+
+        return convert
+
+    def _base_set_many(self, mode, data, timeout=DEFAULT_TIMEOUT):
+        # data maps made-and-validated keys to values (value is None and unused
+        # for "touch"). Returns the keys that were not stored.
+        if not data:
+            return []
         timeout = self.get_backend_timeout(timeout)
         db = router.db_for_write(self.cache_model_class)
         connection = connections[db]
@@ -132,84 +161,122 @@ class DatabaseCache(BaseDatabaseCache):
                 tz = UTC if settings.USE_TZ else None
                 exp = datetime.fromtimestamp(timeout, tz=tz)
             exp = exp.replace(microsecond=0)
-            if self._cull_probability and random.random() <= self._cull_probability:
-                cursor.execute("SELECT COUNT(*) FROM %s" % table)
-                num = cursor.fetchone()[0]
-                if num > self._max_entries:
-                    self._cull(db, cursor, now, num)
-            pickled = pickle.dumps(value, self.pickle_protocol)
-            # The DB column is expecting a string, so make sure the value is a
-            # string, not bytes. Refs #19274.
-            b64encoded = base64.b64encode(pickled).decode("latin1")
+            exp = connection.ops.adapt_datetimefield_value(exp)
+            keys = list(data)
             try:
                 # Note: typecasting for datetimes is needed by some 3rd party
                 # database backends. All core backends work without
                 # typecasting, so be careful about changes here - test suite
                 # will NOT pick regressions.
                 with transaction.atomic(using=db):
+                    # Find which keys already exist, and when they expire.
                     cursor.execute(
-                        "SELECT %s, %s FROM %s WHERE %s = %%s"
+                        "SELECT %s, %s FROM %s WHERE %s IN (%s)"
                         % (
                             quote_name("cache_key"),
                             quote_name("expires"),
                             table,
                             quote_name("cache_key"),
+                            ", ".join(["%s"] * len(keys)),
                         ),
-                        [key],
+                        keys,
                     )
-                    result = cursor.fetchone()
+                    convert_expires = self._expires_converter(connection)
+                    existing = {
+                        key: convert_expires(expires)
+                        for key, expires in cursor.fetchall()
+                    }
 
-                    if result:
-                        current_expires = result[1]
-                        expression = models.Expression(
-                            output_field=models.DateTimeField()
-                        )
-                        for converter in connection.ops.get_db_converters(
-                            expression
-                        ) + expression.get_db_converters(connection):
-                            current_expires = converter(
-                                current_expires, expression, connection
+                    if mode == "touch":
+                        present = [key for key in keys if key in existing]
+                        if present:
+                            cursor.execute(
+                                "UPDATE %s SET %s = %%s WHERE %s IN (%s)"
+                                % (
+                                    table,
+                                    quote_name("expires"),
+                                    quote_name("cache_key"),
+                                    ", ".join(["%s"] * len(present)),
+                                ),
+                                [exp, *present],
                             )
+                        return [key for key in keys if key not in existing]
 
-                    exp = connection.ops.adapt_datetimefield_value(exp)
-                    if result and mode == "touch":
-                        cursor.execute(
-                            "UPDATE %s SET %s = %%s WHERE %s = %%s"
-                            % (table, quote_name("expires"), quote_name("cache_key")),
-                            [exp, key],
-                        )
-                    elif result and (
-                        mode == "set" or (mode == "add" and current_expires < now)
+                    # "set" overwrites any entry; "add" only overwrites an
+                    # expired one (a live entry is a failure to store).
+                    to_store = {}
+                    failed_keys = []
+                    for key, value in data.items():
+                        if mode == "add" and key in existing and existing[key] >= now:
+                            failed_keys.append(key)
+                        else:
+                            to_store[key] = value
+
+                    # Cull before inserting: this keeps the new rows safe from a
+                    # CULL_FREQUENCY=0 cache (whose _cull() clears the table) and
+                    # lets _cull() free room for the batch. A write may grow the
+                    # table to MAX_ENTRIES before culling, so size the check by
+                    # the new rows less that tolerated one (a single new key then
+                    # matches set()). MAX_ENTRIES is a soft target: an oversized
+                    # batch into a near-empty table can still overshoot.
+                    new_keys = [key for key in to_store if key not in existing]
+                    if (
+                        new_keys
+                        and self._cull_probability
+                        and random.random() <= self._cull_probability
                     ):
+                        cursor.execute("SELECT COUNT(*) FROM %s" % table)
+                        num = cursor.fetchone()[0]
+                        projected = num + len(new_keys) - 1
+                        if projected > self._max_entries:
+                            self._cull(db, cursor, now, projected)
+
+                    # Replace existing entries with a delete + bulk insert, so
+                    # new and updated keys share one insert path.
+                    replace = [key for key in to_store if key in existing]
+                    if replace:
                         cursor.execute(
-                            "UPDATE %s SET %s = %%s, %s = %%s WHERE %s = %%s"
+                            "DELETE FROM %s WHERE %s IN (%s)"
                             % (
                                 table,
-                                quote_name("value"),
-                                quote_name("expires"),
                                 quote_name("cache_key"),
+                                ", ".join(["%s"] * len(replace)),
                             ),
-                            [b64encoded, exp, key],
+                            replace,
                         )
-                    elif mode != "touch":
-                        cursor.execute(
-                            "INSERT INTO %s (%s, %s, %s) VALUES (%%s, %%s, %%s)"
-                            % (
-                                table,
-                                quote_name("cache_key"),
-                                quote_name("value"),
-                                quote_name("expires"),
-                            ),
-                            [key, b64encoded, exp],
-                        )
-                    else:
-                        return False  # touch failed.
+
+                    if to_store:
+                        self._bulk_insert(cursor, connection, table, to_store, exp)
+                    return failed_keys
             except DatabaseError:
                 # To be threadsafe, updates/inserts are allowed to fail
-                # silently
-                return False
-            else:
-                return True
+                # silently; the whole batch is then reported as failed.
+                return keys
+
+    def _bulk_insert(self, cursor, connection, table, data, exp):
+        quote_name = connection.ops.quote_name
+        # A None per column tells bulk_insert_sql() to emit plain, uncast
+        # placeholders (only Oracle casts, and it skips None fields), matching
+        # the single-row INSERT.
+        fields = [None, None, None]
+        items = list(data.items())
+        # Batch to stay under the backend's max query parameters. The IN clauses
+        # above aren't batched, matching get_many()/delete_many().
+        batch_size = connection.ops.bulk_batch_size(fields, items)
+        insert = "INSERT INTO %s (%s, %s, %s) " % (
+            table,
+            quote_name("cache_key"),
+            quote_name("value"),
+            quote_name("expires"),
+        )
+        for offset in range(0, len(items), batch_size):
+            batch = items[offset : offset + batch_size]
+            placeholder_rows = [["%s", "%s", "%s"] for _ in batch]
+            values_sql = connection.ops.bulk_insert_sql(fields, placeholder_rows)
+            params = []
+            for key, value in batch:
+                params += [key, self._encode(value), exp]
+            cursor.execute(insert + values_sql, params)
 
     def delete(self, key, version=None):
         key = self.make_and_validate_key(key, version=version)

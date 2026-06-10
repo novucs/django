@@ -26,9 +26,15 @@ from django.core.cache import (
     caches,
 )
 from django.core.cache.backends.base import BaseCache, InvalidCacheBackendError
+from django.core.cache.backends.db import DatabaseCache
 from django.core.cache.backends.redis import RedisCacheClient
 from django.core.cache.utils import make_template_fragment_key
-from django.db import close_old_connections, connection, connections
+from django.db import (
+    DatabaseError,
+    close_old_connections,
+    connection,
+    connections,
+)
 from django.db.backends.utils import CursorWrapper
 from django.http import (
     HttpRequest,
@@ -1292,6 +1298,77 @@ class DBCacheTests(BaseCacheTests, TransactionTestCase):
         cache.set_many({"a": 1, "b": 2, "c": 3})
         with self.assertNumQueries(1):
             cache.delete_many(["a", "b", "c"])
+
+    def test_set_many_num_queries(self):
+        old_cull_probability = cache._cull_probability
+        # Disable culling to keep the query count deterministic.
+        cache._cull_probability = 0
+        try:
+            with CaptureQueriesContext(connection) as captured_queries:
+                cache.set_many({"a": 1, "b": 2, "c": 3, "d": 4})
+        finally:
+            cache._cull_probability = old_cull_probability
+        # All values are written with a single bulk INSERT regardless of the
+        # number of keys (one SELECT checks for existing keys beforehand).
+        num_insert_queries = sum(
+            query["sql"].count("INSERT INTO") for query in captured_queries
+        )
+        self.assertEqual(num_insert_queries, 1)
+
+    def test_set_many_update_num_queries(self):
+        cache.set_many({"a": 1, "b": 2, "c": 3, "d": 4})
+        old_cull_probability = cache._cull_probability
+        # Disable culling to keep the query count deterministic.
+        cache._cull_probability = 0
+        try:
+            with CaptureQueriesContext(connection) as captured_queries:
+                cache.set_many({"a": 10, "b": 20, "c": 30, "d": 40})
+        finally:
+            cache._cull_probability = old_cull_probability
+        # Existing keys are replaced with a single DELETE and a single bulk
+        # INSERT, regardless of the number of keys.
+        sql = " ".join(query["sql"] for query in captured_queries)
+        self.assertEqual(sql.count("DELETE FROM"), 1)
+        self.assertEqual(sql.count("INSERT INTO"), 1)
+        self.assertEqual(
+            cache.get_many(["a", "b", "c", "d"]),
+            {"a": 10, "b": 20, "c": 30, "d": 40},
+        )
+
+    def test_set_many_mixed_new_and_existing(self):
+        cache.set_many({"a": 1, "b": 2})
+        failed_keys = cache.set_many({"b": 20, "c": 3, "d": 4})
+        self.assertEqual(failed_keys, [])
+        self.assertEqual(
+            cache.get_many(["a", "b", "c", "d"]),
+            {"a": 1, "b": 20, "c": 3, "d": 4},
+        )
+
+    def test_set_many_culls(self):
+        # set_many() participates in culling: the cull check is sized by the
+        # number of new rows, so a batch larger than MAX_ENTRIES triggers it.
+        old_max_entries = cache._max_entries
+        old_cull_probability = cache._cull_probability
+        cache._max_entries = 5
+        cache._cull_probability = 1.0
+        try:
+            with mock.patch.object(cache, "_cull") as mocked:
+                cache.set_many({"cull%d" % i: i for i in range(10)})
+        finally:
+            cache._max_entries = old_max_entries
+            cache._cull_probability = old_cull_probability
+        mocked.assert_called_once()
+
+    def test_set_many_failure_returns_keys(self):
+        # When the write fails (e.g. a concurrent writer trips the unique
+        # constraint), the whole batch is reported as failed and nothing is
+        # stored.
+        with mock.patch.object(
+            DatabaseCache, "_bulk_insert", side_effect=DatabaseError("Forced failure")
+        ):
+            failed_keys = cache.set_many({"key1": "spam", "key2": "eggs"})
+        self.assertEqual(sorted(failed_keys), ["key1", "key2"])
+        self.assertEqual(cache.get_many(["key1", "key2"]), {})
 
     def test_cull_queries(self):
         old_max_entries = cache._max_entries
